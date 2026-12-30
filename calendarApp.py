@@ -1,12 +1,10 @@
 import tkinter as tk
 from tkinter import ttk
-from calendar import monthrange, month_name
-from datetime import datetime
+from calendar import monthrange
 import os
-import time
 import datetime
 from threading import Thread
-from autoReg import AutoRegistor
+from autoReg import AutoRegistor, load_user_info, discover_user_profiles
 from dataExtract import DataExtractor # Ensure this is the correct import path for your data extraction function
 import logging
 import argparse
@@ -18,14 +16,16 @@ class CalendarApp:
         self.root = tk.Tk()
 
         self.year = datetime.date.today().year
-        self.months = []  # List of month names from date.yaml
+        self.months = []  # List of (year, month) tuples from availability data
         self.month_index = 0  # Current month index
-        self.month = 1  # Numerical month (updated in load_availability_data)
+        self.month = datetime.date.today().month  # Numerical month (updated in load_availability_data)
         self.selected_dates = []  # List to store selected dates
         self.buttons = {}  # Dictionary to store date buttons/labels
+        self.selected_label = None
         self.main_frame = tk.Frame(self.root)
         self.main_frame.pack(expand=True, pady=5)
         self.refreshing_data = False
+        self.registering = False
         self.last_refreshed_time = str(datetime.datetime.now()).split(".")[0]
         self.monthDict = {
             1: "January", 2: "February", 3: "March", 4: "April", 5: "May", 6: "June",
@@ -50,17 +50,22 @@ class CalendarApp:
         # Initialize headless variable: 1 if headless (non_headless is False), 0 if visible
         self.headless_var = tk.IntVar(value=0 if self.non_headless else 1)
 
-        # Load availability data from DataExtractor
+        # User profile selection variables
+        self.user_profiles = {}
+        self.selected_profile_var = tk.StringVar(value="")
+        self._reload_profiles()
+
+        # Initialize DataExtractor without blocking window startup
         self.extractor = DataExtractor()
-        self.date_multiple_data = self.extractor.extractMultipleData()  # Call the data extraction function
-        self.availability_data = self.load_availability_data()
+        self.date_multiple_data = {}
+        self.availability_data = {}
         
         # Initialize AutoRegistor
         self.registor = AutoRegistor(args)
         
         # Set up window and styles
-        self.root.title(f"Calendar - {self.monthDict[self.months[self.month_index]]} {self.year}")
-        self.root.geometry("450x500")
+        self.root.title(f"Auto Booking - {self.monthDict[self.month]} {self.year}")
+        self.root.geometry("450x540")
         self.root.resizable(False, False)  # Fix window size
         
         # Create styles for rounded square buttons and labels
@@ -102,9 +107,22 @@ class CalendarApp:
         # Initial calendar setup
         self.update_calendar()
 
-        # Start the Tkinter main loop
-        self.root.iconbitmap("autoReg_icon.ico")
+        # Start the Tkinter main loop and fetch availability in background
+        icon_path = os.path.join(os.path.dirname(__file__), "autoReg_icon.ico")
+        if os.path.exists(icon_path):
+            self.root.iconbitmap(icon_path)
+        self.root.after(0, self.refresh_data)
         self.root.mainloop()
+
+    def _reload_profiles(self):
+        self.user_profiles = discover_user_profiles()
+        current = self.selected_profile_var.get()
+        if current in self.user_profiles:
+            return
+        if self.user_profiles:
+            self.selected_profile_var.set(next(iter(self.user_profiles)))
+        else:
+            self.selected_profile_var.set("")
 
     def extract_data(self):
         self.date_data = self.extractor.extractMultipleData()  # Call the data extraction function
@@ -124,17 +142,24 @@ class CalendarApp:
             logging.info("Defaulting to ProtoMAX Waterjet.")
             equipment = 0  # Default to ProtoMAX Waterjet if selection fails
 
-        if not self.date_multiple_data[equipment]:
+        if not self.date_multiple_data or not self.date_multiple_data.get(equipment):
             logging.warning("data cannot be obtained, using empty availability data.")
+            self.months = []
+            self.month_index = 0
+            today = datetime.date.today()
+            self.year, self.month = today.year, today.month
             return {}
         # Get list of months
         self.months = list(self.date_multiple_data[equipment].keys())
         if not self.months:
             logging.warning("No months found in the data obtained, using empty availability data.")
+            self.month_index = 0
+            today = datetime.date.today()
+            self.year, self.month = today.year, today.month
             return {}
         # Set initial month
         self.month_index = 0
-        self.month = self.months[0]
+        self.year, self.month = self.months[0]
         return self.date_multiple_data[equipment]
 
     def update_calendar(self):
@@ -143,7 +168,13 @@ class CalendarApp:
             widget.destroy()
 
         # Update window title
-        current_month_name = self.monthDict[self.months[self.month_index]]
+        has_data = bool(self.months)
+        if has_data:
+            self.year, self.month = self.months[self.month_index]
+        else:
+            today = datetime.date.today()
+            self.year, self.month = today.year, today.month
+        current_month_name = self.monthDict[self.month]
         self.root.title(f"Auto Booking - {current_month_name} {self.year}")
 
         # Header: Month and Year
@@ -166,7 +197,7 @@ class CalendarApp:
         self.buttons.clear()
 
         # Get availability for current month
-        availability = self.availability_data.get(self.inv_monthDict[current_month_name], [False])
+        availability = self.availability_data.get((self.year, self.month), [False])
 
         # Create date buttons or labels
         for day in range(1, num_days + 1):
@@ -213,17 +244,22 @@ class CalendarApp:
         )
         month_button.grid(row=row + 1, column=5, columnspan=2, pady=(2,10))
 
-        if len(self.months) == 1:
+        if len(self.months) <= 1:
             month_button.config(state=tk.DISABLED)
 
         # Note about availability, centered with smaller font
-        note_label = tk.Label(self.main_frame, text="Green: Available, Gray: Unavailable", font=("Arial", 8))
+        if has_data:
+            note_label = tk.Label(self.main_frame, text="Green: Available, Gray: Unavailable", font=("Arial", 8))
+        elif self.refreshing_data:
+            note_label = tk.Label(self.main_frame, text="Loading availability...", fg="blue", font=("Arial", 8))
+        else:
+            note_label = tk.Label(self.main_frame, text="Could not load availability — click Refresh to retry", fg="red", font=("Arial", 8))
         note_label.grid(row=row + 1, column=0, columnspan=3, pady=(2,10))
 
         # Label to display selected dates
         selected_text = f"Selected Dates: {', '.join(str(day) for day in sorted(self.selected_dates))}" if self.selected_dates else "Selected Dates: None"
-        selected_label = tk.Label(self.main_frame, text=selected_text, wraplength=350, font=("Arial", 10))
-        selected_label.grid(row=row + 2, column=0, columnspan=7, pady=(0,2))
+        self.selected_label = tk.Label(self.main_frame, text=selected_text, wraplength=350, font=("Arial", 10))
+        self.selected_label.grid(row=row + 2, column=0, columnspan=7, pady=(0,2))
 
         # Equipment selection checkboxes
         checkbox_frame = tk.Frame(self.main_frame)
@@ -243,6 +279,23 @@ class CalendarApp:
             font=("Arial", 10)
         ).pack(side=tk.LEFT, padx=10)
 
+        # User profile selector dropdown
+        profile_frame = tk.Frame(self.main_frame)
+        profile_frame.grid(row=row + 4, column=0, columnspan=7, pady=(6, 2))
+        tk.Label(profile_frame, text="User Profile:", font=("Arial", 10)).pack(side=tk.LEFT, padx=(0, 6))
+        profile_names = list(self.user_profiles.keys())
+        busy = self.refreshing_data or self.registering
+        profile_combo = ttk.Combobox(
+            profile_frame,
+            textvariable=self.selected_profile_var,
+            values=profile_names if profile_names else ["No profile found"],
+            state=tk.DISABLED if (busy or not profile_names) else "readonly",
+            width=22
+        )
+        if not profile_names:
+            self.selected_profile_var.set("No profile found")
+        profile_combo.pack(side=tk.LEFT)
+
         # Headless option checkbox
         tk.Checkbutton(
             self.main_frame,
@@ -251,26 +304,37 @@ class CalendarApp:
             variable=self.headless_var,
             command=self.toggle_headless_option,
             font=("Arial", 10)
-        ).grid(row=row + 4, column=0, columnspan=7, pady=(10,0))
+        ).grid(row=row + 5, column=0, columnspan=7, pady=(8,0))
 
         # Register button
         register_button = ttk.Button(
             self.main_frame,
             text="Register",
             style="Bold.TButton",
-            command=self.register
+            command=self.register,
+            state=tk.DISABLED if busy else tk.NORMAL
         )
-        register_button.grid(row=row + 5, column=0, columnspan=7, pady=(0,10))
+        register_button.grid(row=row + 6, column=0, columnspan=7, pady=(0,10))
 
         refresh_button = ttk.Button(
             self.main_frame,
             text="Refresh",
             style="Rounded.TButton",
-            command=self.refresh_data
+            command=self.refresh_data,
+            state=tk.DISABLED if busy else tk.NORMAL
         )
-        refresh_button.grid(row=row + 6, column=0, columnspan=7, pady=0)
-        refreshing_label = tk.Label(self.main_frame, fg="green", text="Refreshing data" if self.refreshing_data else f"Last refreshed at: {self.last_refreshed_time}", font=("Arial", 8))
-        refreshing_label.grid(row=row + 7, column=0, columnspan=7, pady=(20,0))
+        refresh_button.grid(row=row + 7, column=0, columnspan=7, pady=0)
+        if self.registering:
+            status_text = "Booking in progress..."
+            status_fg = "blue"
+        elif self.refreshing_data:
+            status_text = "Refreshing data..."
+            status_fg = "green"
+        else:
+            status_text = f"Last refreshed at: {self.last_refreshed_time}"
+            status_fg = "green"
+        refreshing_label = tk.Label(self.main_frame, fg=status_fg, text=status_text, font=("Arial", 8))
+        refreshing_label.grid(row=row + 8, column=0, columnspan=7, pady=(20,0))
 
     def select_waterjet(self):
         # Ensure only one checkbox is selected
@@ -326,41 +390,61 @@ class CalendarApp:
 
     def update_selected_label(self):
         selected_text = f"Selected Dates: {', '.join(str(day) for day in sorted(self.selected_dates))}" if self.selected_dates else "Selected Dates: None"
-        for widget in self.main_frame.grid_slaves(row=self.main_frame.grid_size()[1] - 6, column=0):
-            widget.config(text=selected_text)
+        if self.selected_label is not None:
+            self.selected_label.config(text=selected_text)
 
     def next_month(self):
         if self.month_index < len(self.months) - 1:
             self.month_index += 1
-            self.month = self.months[self.month_index]
+            self.year, self.month = self.months[self.month_index]
             self.selected_dates.clear()
             self.update_calendar()
 
     def previous_month(self):
         if self.month_index > 0:
             self.month_index -= 1
-            self.month = self.months[self.month_index]
+            self.year, self.month = self.months[self.month_index]
             self.selected_dates.clear()
             self.update_calendar()
 
     def refresh_data(self):
-        if self.refreshing_data:
-            logging.info("Data is already being refreshed.")
+        if self.refreshing_data or self.registering:
+            logging.info("Another operation is already in progress.")
             return
         self.refreshing_data = True
         logging.info("refreshing_data: %s", self.refreshing_data)
         self.update_calendar()
-        time.sleep(1)  # Optional delay to show refreshing state
-        # Call extractData to refresh availability data (for multiple months)
-        self.date_multiple_data = self.extractor.extractMultipleData()  # Call the data extraction function
-        self.availability_data = self.load_availability_data()
+        Thread(target=self._refresh_worker, daemon=True).start()
+
+    def _refresh_worker(self):
+        try:
+            data = self.extractor.extractMultipleData()
+        except Exception as e:
+            logging.exception(f"Data refresh failed: {e}")
+            data = None
+        try:
+            self.root.after(0, self._on_refresh_complete, data)
+        except tk.TclError:
+            pass
+
+    def _on_refresh_complete(self, data):
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if data is not None:
+            self.date_multiple_data = data
+            self.availability_data = self.load_availability_data()
+            self.last_refreshed_time = str(datetime.datetime.now()).split(".")[0]
+        self._reload_profiles()
         self.refreshing_data = False
-        # Update last refreshed time
-        self.last_refreshed_time = str(datetime.datetime.now()).split(".")[0]
         self.update_calendar()
 
     def register(self):
-        self.update_calendar()
+        if self.registering or self.refreshing_data:
+            logging.info("Another operation is already in progress.")
+            return
 
         if not self.selected_dates:
             logging.warning("No dates selected for registration.")
@@ -375,38 +459,58 @@ class CalendarApp:
             logging.warning("Please select an equipment (ProtoMAX Waterjet or CNC Milling).")
             return
 
-        # Load user info from userInfo.txt
-        file_path = os.path.join(os.path.dirname(__file__), 'userInfo.txt')
-        user_info = {}
-        try:
-            with open(file_path, "r") as f:
-                lines = f.readlines()
-                for line in lines:
-                    info_type, data = map(str.strip, line.split(": ", 1))
-                    user_info[info_type] = data
-        except FileNotFoundError:
-            logging.error("userInfo.txt not found.")
+        # Load selected user profile
+        selected_profile = self.selected_profile_var.get()
+        profile_path = self.user_profiles.get(selected_profile)
+        if not profile_path:
+            logging.warning("No user profile selected. Add a .txt file to the profiles folder or userInfo.txt.")
             return
 
-        # Convert selected dates to YYMMDD format
-        dates = []
-        for day in self.selected_dates:
-            date_str = f"{str(self.year)[2:]}{self.month:02d}{day:02d}"  # e.g., 250501 for May 1, 2025
-            dates.append(date_str)
+        user_info = load_user_info(profile_path)
+        if user_info is None:
+            return
 
-        # Use AutoRegistor object to register
+        # Snapshot selected dates and booking parameters before starting background thread
+        month = self.month
+        dates = [f"{self.year % 100:02d}{month:02d}{day:02d}" for day in self.selected_dates]
+        url = self.equipment_dict[equipment][1]
+        equipment_name = self.equipment_dict[equipment][0]
+
         self.selected_dates.clear()
-        logging.info(f"Starting registration for {self.equipment_dict[equipment][0]}...")
-        self.registor.register_multiple_dates(
-            lastName=user_info.get("Last Name", ""),
-            firstName=user_info.get("First Name", ""),
-            phoneNum=user_info.get("Phone Number", ""),
-            email=user_info.get("Email", ""),
-            content=user_info.get("Content", ""),
-            url=self.equipment_dict[equipment][1],
-            dates=dates,
-            month=self.month
-        )
+        self.registering = True
+        self.update_calendar()
+        logging.info(f"Starting registration for {equipment_name} using profile '{selected_profile}'...")
+        Thread(target=self._register_worker, args=(user_info, url, dates, month), daemon=True).start()
+
+    def _register_worker(self, user_info, url, dates, month):
+        try:
+            self.registor.register_multiple_dates(
+                lastName=user_info.get("Last Name", ""),
+                firstName=user_info.get("First Name", ""),
+                phoneNum=user_info.get("Phone Number", ""),
+                email=user_info.get("Email", ""),
+                content=user_info.get("Content", ""),
+                url=url,
+                dates=dates,
+                month=month,
+                projectName=user_info.get("Project", "")
+            )
+        except Exception as e:
+            logging.exception(f"Registration failed: {e}")
+        finally:
+            try:
+                self.root.after(0, self._on_register_complete)
+            except tk.TclError:
+                pass
+
+    def _on_register_complete(self):
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self.registering = False
+        self.update_calendar()
 
 def main(args):
     app = CalendarApp(args)

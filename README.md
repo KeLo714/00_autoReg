@@ -43,7 +43,12 @@ First Name: John
 Phone Number: 12345678
 Email: john.doe@example.com
 Content: Project Description
+Project: Your Project Name
 ```
+
+### Multiple User Profiles (Optional)
+
+To save details for multiple people (or projects), place separate `.txt` files inside the `profiles/` folder (for example, `profiles/Kelvin.txt` and `profiles/Alice.txt`) using the same format as `userInfo.txt`. You can then choose which profile to use from the **User Profile** dropdown in the app window. Click **Refresh** to pick up newly added profile files without restarting.
 
 ## Usage
 

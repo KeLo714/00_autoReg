@@ -1,5 +1,6 @@
 *.ico
 userInfo.txt
+profiles/
 
 assets/
 __pycache__/
